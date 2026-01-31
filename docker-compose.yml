@@ -1,0 +1,35 @@
+services:
+  tourney-bot:
+    build: .
+    container_name: tourney-bot
+    restart: unless-stopped
+    environment:
+      # Discord
+      DISCORD_TOKEN: "${DISCORD_TOKEN}"
+      DISCORD_GUILD_ID: "${DISCORD_GUILD_ID}"
+
+      # Challonge
+      CHALLONGE_USERNAME: "${CHALLONGE_USERNAME}"
+      CHALLONGE_API_KEY: "${CHALLONGE_API_KEY}"
+      CHALLONGE_TOURNAMENT_SLUG: "${CHALLONGE_TOURNAMENT_SLUG}"
+
+      # Channels
+      REGISTRATION_CHANNEL_ID: "${REGISTRATION_CHANNEL_ID}"
+      ROOMS_CHANNEL_ID: "${ROOMS_CHANNEL_ID}"
+      BRACKET_CHANNEL_ID: "${BRACKET_CHANNEL_ID}"
+      RESULTS_CHANNEL_ID: "${RESULTS_CHANNEL_ID}"
+
+      # Schedule
+      TOURNAMENT_START_UTC: "${TOURNAMENT_START_UTC}"   # ex: 2026-01-25T21:00:00Z
+      REG_CLOSE_MINUTES: "5"
+
+      # Bot options
+      RACE_TO: "3"
+      DB_PATH: "/app/data/bot.sqlite"
+    volumes:
+      - tourney_data:/app/data
+
+volumes:
+  tourney_data:
+    name: tourney_data
+    external: true
