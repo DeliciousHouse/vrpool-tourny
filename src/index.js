@@ -4,9 +4,14 @@ import {
   Client, GatewayIntentBits, ChannelType, PermissionsBitField
 } from "discord.js";
 
-import { openDb, getState, setState } from "./store.js";
+import { openDb, getState, setState, migrate } from "./store.js";
 import { challongeClient } from "./challonge.js";
 import { registerCommands } from "./discord-commands.js";
+import {
+  getActiveTournamentContext,
+  getTournamentSlugForFormat,
+  persistActiveContext
+} from "./rotation.js";
 
 const {
   DISCORD_TOKEN, DISCORD_GUILD_ID,
@@ -16,6 +21,7 @@ const {
 } = process.env;
 
 const db = openDb(DB_PATH);
+migrate(db);
 
 const challonge = challongeClient({
   username: CHALLONGE_USERNAME,
@@ -42,6 +48,9 @@ function validateScore(score, raceTo) {
 async function closeRegistrationAndStart() {
   const already = getState(db, "registration_closed", "0");
   if (already === "1") return;
+
+  const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
+  persistActiveContext(db, ctx);
 
   // Pull solo regs
   const regs = db.prepare("SELECT * FROM registrations ORDER BY created_at ASC").all();
@@ -72,12 +81,12 @@ async function closeRegistrationAndStart() {
   // Create Challonge participants = teams
   const teams = db.prepare("SELECT * FROM teams ORDER BY team_id ASC").all();
   for (const t of teams) {
-    const p = await challonge.createParticipant(CHALLONGE_TOURNAMENT_SLUG, t.team_name);
+    const p = await challonge.createParticipant(ctx.slug, t.team_name);
     db.prepare("UPDATE teams SET challonge_participant_id=? WHERE team_id=?").run(p.id, t.team_id);
   }
 
   // Start tournament
-  await challonge.startTournament(CHALLONGE_TOURNAMENT_SLUG);
+  await challonge.startTournament(ctx.slug);
 
   // Post bracket announcement
   const bracketCh = await client.channels.fetch(BRACKET_CHANNEL_ID);
@@ -92,8 +101,11 @@ async function closeRegistrationAndStart() {
 }
 
 async function announceOpenMatches() {
-  const matches = await challonge.listMatches(CHALLONGE_TOURNAMENT_SLUG);
-  const participants = await challonge.listParticipants(CHALLONGE_TOURNAMENT_SLUG);
+  const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
+  persistActiveContext(db, ctx);
+
+  const matches = await challonge.listMatches(ctx.slug);
+  const participants = await challonge.listParticipants(ctx.slug);
   const partById = new Map(participants.map(p => [p.id, p]));
 
   const roomsCh = await client.channels.fetch(ROOMS_CHANNEL_ID);
@@ -101,7 +113,7 @@ async function announceOpenMatches() {
   for (const m of matches) {
     if (m.state !== "open") continue;
 
-    const exists = db.prepare("SELECT 1 FROM announced_matches WHERE challonge_match_id=?").get(m.id);
+    const exists = db.prepare("SELECT 1 FROM announced_matches WHERE scope=? AND challonge_match_id=?").get(ctx.format, m.id);
     if (exists) continue;
 
     const p1 = partById.get(m.player1_id);
@@ -140,8 +152,8 @@ B: ${team2.team_name}
 /report match_id:${m.id} winner:A|B score:3-0|3-1|3-2`
     );
 
-    db.prepare("INSERT INTO announced_matches(challonge_match_id, thread_id, created_at) VALUES (?,?,?)")
-      .run(m.id, thread.id, new Date().toISOString());
+    db.prepare("INSERT INTO announced_matches(scope, challonge_match_id, thread_id, created_at) VALUES (?,?,?,?)")
+      .run(ctx.format, m.id, thread.id, new Date().toISOString());
   }
 }
 
@@ -167,6 +179,9 @@ client.on("interactionCreate", async (interaction) => {
   }
 
   if (interaction.commandName === "report") {
+    const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
+    persistActiveContext(db, ctx);
+
     const matchId = interaction.options.getInteger("match_id");
     const winnerSide = interaction.options.getString("winner");
     const scoreStr = interaction.options.getString("score");
@@ -179,14 +194,14 @@ client.on("interactionCreate", async (interaction) => {
     }
 
     // Validate reporter belongs to match thread members by mapping match -> teams
-    const matches = await challonge.listMatches(CHALLONGE_TOURNAMENT_SLUG);
+    const matches = await challonge.listMatches(ctx.slug);
     const match = matches.find(x => x.id === matchId);
     if (!match || match.state !== "open") {
       await interaction.reply({ content: "Match not open or not found.", ephemeral: true });
       return;
     }
 
-    const parts = await challonge.listParticipants(CHALLONGE_TOURNAMENT_SLUG);
+    const parts = await challonge.listParticipants(ctx.slug);
     const partById = new Map(parts.map(p => [p.id, p]));
 
     const teamA = db.prepare("SELECT * FROM teams WHERE challonge_participant_id=?").get(match.player1_id);
@@ -202,7 +217,7 @@ client.on("interactionCreate", async (interaction) => {
 
     // Challonge scores_csv expects "A-B"
     const scoresCsv = `${parsed.a}-${parsed.b}`;
-    await challonge.updateMatch(CHALLONGE_TOURNAMENT_SLUG, matchId, scoresCsv, winnerId);
+    await challonge.updateMatch(ctx.slug, matchId, scoresCsv, winnerId);
 
     // Announce in #rooms main channel
     const roomsCh = await client.channels.fetch(ROOMS_CHANNEL_ID);
@@ -242,6 +257,35 @@ client.once("ready", async () => {
       await announceOpenMatches();
     }
   }, 20000);
+
+  cron.schedule("0 7 * * 0", async () => {
+    const currentFormat = getState(db, "active_format", "");
+    const currentSlug = getTournamentSlugForFormat(db, currentFormat) || CHALLONGE_TOURNAMENT_SLUG;
+
+    if (currentFormat && currentSlug) {
+      const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
+      ctx.format = currentFormat;
+      ctx.slug = currentSlug;
+      persistActiveContext(db, ctx);
+
+      const matches = await challonge.listMatches(ctx.slug);
+      const complete = matches.every(m => {
+        const state = (m.state || m.status || "").toLowerCase();
+        return state === "complete" || state === "completed" || state === "done";
+      });
+
+      if (!complete) {
+        setState(db, "rotation_paused", "1");
+        setState(db, "rotation_paused_reason", `prior tournament not complete: ${currentSlug}`);
+        return;
+      }
+    }
+
+    setState(db, "rotation_paused", "0");
+    setState(db, "rotation_paused_reason", "");
+    const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
+    persistActiveContext(db, ctx);
+  }, { timezone: "America/Los_Angeles" });
 });
 
 client.login(DISCORD_TOKEN);
