@@ -7,6 +7,15 @@ export function challongeClient({ username, apiKey }) {
   const http = axios.create({ baseURL: BASE, auth });
 
   return {
+    async getTournament(tournament) {
+      const res = await http.get(`/tournaments/${tournament}.json`);
+      return res.data.tournament;
+    },
+
+    async resetTournament(tournament) {
+      await http.post(`/tournaments/${tournament}/reset.json`);
+    },
+
     async createParticipant(tournament, name) {
       const res = await http.post(`/tournaments/${tournament}/participants.json`, {
         participant: { name }
@@ -33,6 +42,10 @@ export function challongeClient({ username, apiKey }) {
     async listParticipants(tournament) {
       const res = await http.get(`/tournaments/${tournament}/participants.json`);
       return res.data.map(x => x.participant);
+    },
+
+    async deleteParticipant(tournament, participantId) {
+      await http.delete(`/tournaments/${tournament}/participants/${participantId}.json`);
     }
   };
 }

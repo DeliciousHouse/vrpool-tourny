@@ -9,7 +9,6 @@ import { challongeClient } from "./challonge.js";
 import { registerCommands } from "./discord-commands.js";
 import {
   getActiveTournamentContext,
-  getTournamentSlugForFormat,
   persistActiveContext
 } from "./rotation.js";
 
@@ -43,6 +42,28 @@ function validateScore(score, raceTo) {
   if (a !== raceTo && b !== raceTo) return null;
   if (a > raceTo || b > raceTo) return null;
   return { a, b };
+}
+
+async function prepareTournamentForWeek(ctx) {
+  db.prepare("UPDATE teams SET challonge_participant_id=NULL").run();
+  db.prepare("DELETE FROM announced_matches WHERE scope=?").run(ctx.format);
+
+  const tournament = await challonge.getTournament(ctx.slug);
+  const state = (tournament.state || "").toLowerCase();
+  const matchesCount = Number(tournament.matches_count || tournament.matchesCount || 0);
+  if (state !== "pending" || matchesCount > 0) {
+    await challonge.resetTournament(ctx.slug);
+  }
+
+  const participants = await challonge.listParticipants(ctx.slug);
+  for (const p of participants) {
+    await challonge.deleteParticipant(ctx.slug, p.id);
+  }
+
+  const remaining = await challonge.listParticipants(ctx.slug);
+  if (remaining.length !== 0) {
+    throw new Error(`reset incomplete for ${ctx.slug}: ${remaining.length} participants remain`);
+  }
 }
 
 async function closeRegistrationAndStart() {
@@ -259,31 +280,18 @@ client.once("ready", async () => {
   }, 20000);
 
   cron.schedule("0 7 * * 0", async () => {
-    const currentFormat = getState(db, "active_format", "");
-    const currentSlug = getTournamentSlugForFormat(db, currentFormat) || CHALLONGE_TOURNAMENT_SLUG;
+    const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
 
-    if (currentFormat && currentSlug) {
-      const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
-      ctx.format = currentFormat;
-      ctx.slug = currentSlug;
-      persistActiveContext(db, ctx);
-
-      const matches = await challonge.listMatches(ctx.slug);
-      const complete = matches.every(m => {
-        const state = (m.state || m.status || "").toLowerCase();
-        return state === "complete" || state === "completed" || state === "done";
-      });
-
-      if (!complete) {
-        setState(db, "rotation_paused", "1");
-        setState(db, "rotation_paused_reason", `prior tournament not complete: ${currentSlug}`);
-        return;
-      }
+    try {
+      await prepareTournamentForWeek(ctx);
+    } catch (err) {
+      setState(db, "rotation_paused", "1");
+      setState(db, "rotation_paused_reason", `weekly reset failed: ${err?.message || err}`);
+      return;
     }
 
     setState(db, "rotation_paused", "0");
     setState(db, "rotation_paused_reason", "");
-    const ctx = getActiveTournamentContext(db, CHALLONGE_TOURNAMENT_SLUG);
     persistActiveContext(db, ctx);
   }, { timezone: "America/Los_Angeles" });
 });
